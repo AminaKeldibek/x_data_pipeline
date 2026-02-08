@@ -1,0 +1,117 @@
+seed: 42
+cache_dir: .cache
+
+# === EXECUTION SETTINGS ===
+execution:
+  mode: parallel              # parallel | sequential | streaming
+  num_workers: 4              # CPU cores / processes
+  shard_size: 50000           # rows per shard
+  streaming: false            # if true, never load full dataset into RAM
+  rate_limit_default: null    # global default rate limit for API calls
+
+# === WHERE DATA COMES FROM ===
+sources:
+  stories:
+    backend: huggingface
+    path: SimpleStories/SimpleStories
+    split: train
+    revision: "a1b2c3d"        # pinned commit hash for reproducibility
+    streaming: true             # stream from source, don't download entire dataset
+    num_examples: null          # optional: subsample for dev (null = use all)
+
+  wiki:
+    backend: s3
+    bucket: timaeus-datasets
+    key: wiki_children/v2.parquet
+    streaming: false            # S3 parquet loaded in full
+
+# === PROCESSING PIPELINE (DAG) ===
+# Steps form a DAG — "input" references earlier step names or source names
+pipeline:
+  - name: filter_scary_keywords
+    op: filter_keywords
+    input: stories
+    params:
+      column: story
+      keywords: [monster, blood, haunted, ghost, demon, zombie,
+                 vampire, werewolf, murder, kill, terror, horror,
+                 scary, spooky, nightmare, evil, scream, creepy]
+      threshold: 2              # flag if >= 2 keywords found (reduces false positives)
+      mode: exclude
+    # inherits global execution settings (parallel, 4 workers)
+
+  - name: filter_scary_llm
+    op: llm_annotate
+    input: filter_scary_keywords
+    cache: true                 # critical — don't re-run expensive LLM calls
+    execution:                  # per-step override
+      num_workers: 8            # more concurrent workers for API-bound task
+      rate_limit: 100/min       # respect API rate limits
+    params:
+      model: gpt-4o-mini
+      prompt: "Is this story scary for a child? Answer only yes or no.\n\nStory: {story}"
+      output_column: is_scary_llm
+      temperature: 0            # maximize determinism
+
+  - name: remove_scary
+    op: filter_column
+    input: filter_scary_llm
+    params:
+      column: is_scary_llm
+      value: "no"               # keep only non-scary
+
+  - name: add_perplexity
+    op: perplexity_score
+    input: remove_scary
+    params:
+      model: gpt2
+      column: story
+      output_column: perplexity
+
+  - name: clean_stories
+    op: filter_range
+    input: add_perplexity
+    params:
+      column: word_count
+      min: 20                   # drop very short stories
+      max: 500                  # drop very long ones
+
+  - name: merge_sources
+    op: merge
+    input: [clean_stories, wiki]  # DAG: two inputs merged
+    params:
+      strategy: interleave
+      weights: [0.7, 0.3]
+
+  - name: sort_difficulty
+    op: sort
+    input: merge_sources
+    execution:
+      mode: sequential          # sort needs coordination across shards
+    params:
+      column: flesch_kincaid_grade
+      ascending: true
+
+# === CURRICULUM SCHEDULE ===
+# Controls how processed data is fed to the model during training.
+# Separate from pipeline — changing schedule doesn't re-run data processing.
+curriculum:
+  type: continuous_mix
+  pools:
+    easy:
+      source: sort_difficulty
+      filter: { column: flesch_kincaid_grade, max: 3.0 }
+    medium:
+      source: sort_difficulty
+      filter: { column: flesch_kincaid_grade, min: 3.0, max: 6.0 }
+    hard:
+      source: sort_difficulty
+      filter: { column: flesch_kincaid_grade, min: 6.0 }
+  schedule:
+    # mixing weights interpolated linearly between checkpoints
+    - step: 0
+      mix: { easy: 0.8, medium: 0.2, hard: 0.0 }
+    - step: 5000
+      mix: { easy: 0.2, medium: 0.5, hard: 0.3 }
+    - step: 10000
+      mix: { easy: 0.0, medium: 0.2, hard: 0.8 }

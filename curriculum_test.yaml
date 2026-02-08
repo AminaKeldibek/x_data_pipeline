@@ -1,0 +1,43 @@
+seed: 42
+cache_dir: .cache
+
+execution:
+  mode: sequential
+  num_workers: 1
+  shard_size: 50000
+  streaming: false
+
+sources:
+  stories:
+    backend: huggingface
+    path: SimpleStories/SimpleStories
+    split: train
+    streaming: false
+    num_examples: 100
+
+pipeline:
+  - name: remove_scary
+    op: filter_keywords
+    input: stories
+    params:
+      column: story
+      keywords: [monster, blood, haunted, ghost, demon, zombie,
+                 vampire, werewolf, murder, kill, terror, horror,
+                 scary, spooky, nightmare, evil, scream, creepy]
+      threshold: 1
+      mode: exclude
+
+  - name: clean_stories
+    op: filter_range
+    input: remove_scary
+    params:
+      column: word_count
+      min: 20
+      max: 500
+
+  - name: sort_difficulty
+    op: sort
+    input: clean_stories
+    params:
+      column: flesch_kincaid_grade
+      ascending: true
